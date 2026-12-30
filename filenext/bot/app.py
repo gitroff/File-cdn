@@ -152,7 +152,7 @@ def main():
         raise SystemExit("OWNER_IDS must contain numeric Telegram user IDs.") from None
     if not token or not github_token or not owners:
         raise SystemExit("Set TELEGRAM_BOT_TOKEN, GITHUB_TOKEN and OWNER_IDS.")
-    store = GitHubCatalog(github_token, os.getenv("GITHUB_REPO", "gitroff/File-cdn"),
+    store = GitHubCatalog(github_token, os.getenv("GITHUB_REPO", "gitroff/Porndb"),
                           os.getenv("GITHUB_BRANCH", "main"))
     app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
     app.bot_data.update(owners=owners, indexer=CatalogIndexer(store))

@@ -15,8 +15,7 @@ Configure environment variables in your host's secret manager:
 - `GITHUB_TOKEN`: fine-grained GitHub personal access token with **Contents:
   Read and write** on the destination repository.
 - `OWNER_IDS`: your Telegram numeric user ID (comma-separated for multiple owners).
-- `GITHUB_REPO`: defaults to `gitroff/File-cdn`; use a private repo if you want
-  the metadata to remain private.
+- `GITHUB_REPO`: defaults to `gitroff/Porndb` (private database repository). Grant the token Contents read/write on this repository, not the bot source repository.
 - `GITHUB_BRANCH`: defaults to `main`.
 - `LOG_LEVEL`: defaults to INFO.
 
@@ -44,8 +43,7 @@ existing chunk is never overwritten.
 Files contain URLs, not media. Only explicitly declared direct media links with
 known video extensions and valid thumbnail URLs are recorded. Embedded or
 ambiguous links and missing thumbnails are skipped rather than requesting media
-bytes. Links are not tested for availability and may expire. The default
-repository is public, so its JSON files are public too.
+bytes. Links are not tested for availability and may expire. The default storage repository is private and separate from the bot source repository.
 
 The existing collection adapter follows pagination up to 100 listing pages.
 The job is sequential to keep request volume and memory bounded. Existing
