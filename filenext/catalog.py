@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit, urljoin
 
 import httpx
 
-from filenext.extractors.veporn import VePornExtractor
+from filenext.extractors.veporn import VePornExtractor, is_direct_media_url
 from filenext.extractors.base import ExtractionError
 
 
@@ -119,7 +119,10 @@ def api_record(entry: dict, collection_url: str, tags: dict) -> dict:
         "id": f"veporn:{video_id}", "video_id": video_id,
         "title": title.strip(), "slug": slug, "source_url": source,
         "thumbnail_url": declared_url("thumbnailUrl"),
-        "cdn_url": declared_url("cdnUrl"),
+        "declared_url": declared_url("cdnUrl"),
+        "cdn_url": None,
+        "cdn_status": "unresolved",
+        "cdn_kind": None,
         "duration": entry.get("duration"),
         "categories": sorted(set(tags.get("categories", []))),
         "models": sorted(set(tags.get("models", []))),
@@ -145,6 +148,24 @@ def api_record(entry: dict, collection_url: str, tags: dict) -> dict:
 def merge_tags(record: dict, tags: dict) -> dict:
     return {**record, **{key: sorted(set(record.get(key, [])) | set(tags.get(key, [])))
                         for key in ("categories", "models")}}
+
+
+def cdn_kind(url: str) -> str:
+    path = urlsplit(url).path.lower()
+    return "hls" if path.endswith(".m3u8") else "dash" if path.endswith(".mpd") else "file"
+
+
+def merge_record(existing: dict, incoming: dict) -> dict:
+    """Repair stale player URLs without overwriting a valid CDN during a race."""
+    record = merge_tags(existing, incoming)
+    if "cdn_status" not in incoming:
+        return record
+    if is_direct_media_url(existing.get("cdn_url")) and not is_direct_media_url(incoming.get("cdn_url")):
+        return record
+    for key in ("declared_url", "cdn_url", "cdn_status", "player_url", "cdn_kind"):
+        if key in incoming:
+            record[key] = incoming[key]
+    return record
 
 
 class GitHubCatalog:
@@ -206,7 +227,7 @@ class GitHubCatalog:
                     if chunk_path(record["video_id"]) != path:
                         raise CatalogError("Record does not belong to this chunk.")
                     if rid in rows:
-                        merged = merge_tags(rows[rid], record)
+                        merged = merge_record(rows[rid], record)
                         if merged != rows[rid]:
                             rows[rid] = merged
                             updated += 1
@@ -265,15 +286,33 @@ class CatalogIndexer:
                     new_count = 0
                     for vid, entry in items:
                         rid = "veporn:" + vid
-                        if rid in known:
+                        existing = known.get(rid)
+                        if existing is not None:
                             stats["duplicates"] += 1
-                            changed = merge_tags(known[rid], tags)
-                            if changed != known[rid]:
-                                records.append(changed)
-                            continue
+                            if is_direct_media_url(existing.get("cdn_url")):
+                                changed = merge_tags(existing, tags)
+                                if changed != existing:
+                                    records.append(changed)
+                                continue
                         try:
-                            records.append(api_record(entry, url, tags))
-                            new_count += 1
+                            record = api_record(entry, url, tags)
+                            declared = record["declared_url"]
+                            if is_direct_media_url(declared):
+                                record.update(cdn_url=declared, cdn_status="direct", player_url=None, cdn_kind=cdn_kind(declared))
+                            else:
+                                record["player_url"] = declared
+                                try:
+                                    resolved = await self.extractor.resolve_catalog_cdn(declared, record["source_url"])
+                                    if not is_direct_media_url(resolved):
+                                        raise ExtractionError("Resolver did not return a direct video file.")
+                                    record.update(cdn_url=resolved, cdn_status="resolved", cdn_kind=cdn_kind(resolved))
+                                except ExtractionError as exc:
+                                    stats["failed"] += 1
+                                    stats["cdn_unresolved"] = stats.get("cdn_unresolved", 0) + 1
+                                    log.warning("CDN unresolved for API video %s: %s", vid, exc)
+                            records.append(record)
+                            if existing is None:
+                                new_count += 1
                         except (CatalogError, ValueError) as exc:
                             stats["failed"] += 1
                             log.warning("Skipped API video %s: %s", vid, exc)

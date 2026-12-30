@@ -152,7 +152,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         entries = []
         for idx in range(85):
             entry = api_entry(f"uuid-example-{idx}", f"sample-without-numeric-suffix-{chr(97 + idx % 26)}")
-            entry["cdnUrl"] = f"https://cdn.example.test/media/{idx}"
+            entry["cdnUrl"] = f"https://cdn.example.test/media/{idx}.mp4"
             entry["externalId"] = str(idx)
             entries.append(entry)
         calls = []
@@ -176,7 +176,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cursor=", calls[1])
         self.assertLess(len(self.github.files), 85)
         row, _ = await self.store.read_chunk(chunk_path("uuid-example-0"))
-        self.assertEqual(row["veporn:uuid-example-0"]["cdn_url"], "https://cdn.example.test/media/0")
+        self.assertEqual(row["veporn:uuid-example-0"]["cdn_url"], "https://cdn.example.test/media/0.mp4")
         self.assertIn("example-model", row["veporn:uuid-example-0"]["models"])
         stats = counters()
         await self.indexer.index("https://veporn.com/pornstar/example-model", stats)
@@ -190,3 +190,53 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         await self.indexer.index("https://veporn.com/category/example", stats)
         self.assertEqual((stats["discovered"], stats["saved"], stats["failed"]), (1, 0, 1))
         self.assertEqual(self.github.writes, 0)
+
+    async def test_repair_existing_player_link_without_video_requests(self):
+        vid = "uuid-player-sample"
+        player = "https://mydaddy.cc/video/demo/"
+        source = "https://cdn.example.test/sample-1080.mp4"
+        path = chunk_path(vid)
+        stale = {"id": "veporn:" + vid, "video_id": vid, "cdn_url": player,
+                 "title": "Sample", "models": ["before"], "categories": []}
+        await self.store.save_chunk(path, [stale])
+        async def pages(url):
+            yield 1, [{**api_entry(vid, "sample-player"), "cdnUrl": player}]
+        self.extractor.iter_collection_metadata = pages
+        requests = []
+        async def handle(request):
+            requests.append(str(request.url))
+            self.assertEqual(str(request.url), player)
+            self.assertNotIn("Range", request.headers)
+            return httpx.Response(200, text=f'<video><source src="{source}" type="video/mp4"></video>',
+                                  headers={"content-type": "text/html"})
+        self.extractor.transport = httpx.MockTransport(handle)
+        stats = counters()
+        await self.indexer.index("https://veporn.com/pornstar/example", stats)
+        self.assertEqual((stats["discovered"], stats["saved"], stats["updated"], stats["failed"]), (1, 0, 1, 0))
+        rows, _ = await self.store.read_chunk(path)
+        record = rows["veporn:" + vid]
+        self.assertEqual(record["cdn_url"], source)
+        self.assertEqual(record["player_url"], player)
+        self.assertEqual(record["cdn_status"], "resolved")
+        self.assertEqual(requests, [player])
+
+    async def test_unresolved_player_no_longer_mislabeled_as_cdn(self):
+        vid = "uuid-unresolved"
+        player = "https://mydaddy.cc/video/demo/"
+        path = chunk_path(vid)
+        stale = {"id": "veporn:" + vid, "video_id": vid, "cdn_url": player,
+                 "title": "Sample", "models": [], "categories": []}
+        await self.store.save_chunk(path, [stale])
+        async def pages(url):
+            yield 1, [{**api_entry(vid, "sample-player"), "cdnUrl": player}]
+        self.extractor.iter_collection_metadata = pages
+        self.extractor.transport = httpx.MockTransport(lambda req: httpx.Response(
+            200, text="<html>Player placeholder</html>", headers={"content-type": "text/html"}))
+        stats = counters()
+        await self.indexer.index("https://veporn.com/pornstar/example", stats)
+        rows, _ = await self.store.read_chunk(path)
+        self.assertIsNone(rows["veporn:" + vid]["cdn_url"])
+        self.assertEqual(rows["veporn:" + vid]["player_url"], player)
+        self.assertEqual(rows["veporn:" + vid]["cdn_status"], "unresolved")
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(stats["updated"], 1)

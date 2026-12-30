@@ -340,3 +340,26 @@ class UnlimitedCollectionTests(unittest.IsolatedAsyncioTestCase):
         extractor = VePornExtractor(transport=httpx.MockTransport(handler))
         pages = [p async for p in extractor.iter_collection_pages("https://veporn.com/pornstar/example")]
         self.assertEqual(pages[0][1], ["https://veporn.com/sample-12345"])
+
+    async def test_resolver_never_reads_non_html_response_body(self):
+        class ForbiddenBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                raise AssertionError("A media body must never be consumed.")
+                yield b""
+        async def handler(request):
+            self.assertEqual(str(request.url), "https://mydaddy.cc/video/demo/")
+            return httpx.Response(200, stream=ForbiddenBody(), headers={"content-type": "video/mp4"})
+        extractor = VePornExtractor(transport=httpx.MockTransport(handler))
+        with self.assertRaisesRegex(VePornExtractionError, "body was not read"):
+            await extractor.resolve_catalog_cdn("https://mydaddy.cc/video/demo/", PAGE_URL)
+
+    async def test_resolver_does_not_follow_redirect_to_media(self):
+        target = "https://cdn.example.test/sample.mp4"
+        calls = []
+        async def handler(request):
+            calls.append(str(request.url))
+            self.assertEqual(str(request.url), "https://mydaddy.cc/video/demo/")
+            return httpx.Response(302, headers={"location": target})
+        extractor = VePornExtractor(transport=httpx.MockTransport(handler))
+        self.assertEqual(await extractor.resolve_catalog_cdn("https://mydaddy.cc/video/demo/", PAGE_URL), target)
+        self.assertEqual(len(calls), 1)

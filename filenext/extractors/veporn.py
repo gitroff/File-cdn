@@ -96,6 +96,18 @@ class _PlayerMetadata(HTMLParser):
             self.scripts.append(data)
 
 
+def is_direct_media_url(url) -> bool:
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url)
+        return (parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+                and not parsed.username and not parsed.password
+                and parsed.path.lower().endswith((".mp4", ".m4v", ".webm", ".mov", ".m3u8", ".mpd")))
+    except ValueError:
+        return False
+
+
 def _direct_player_candidates(page_text: str, page_url: str) -> list[str]:
     parser = _PlayerMetadata()
     parser.feed(page_text)
@@ -123,7 +135,7 @@ def _direct_player_candidates(page_text: str, page_url: str) -> list[str]:
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             continue
-        if parsed.path.lower().endswith((".mp4", ".m4v", ".webm", ".mov")) or mime.lower().split(";", 1)[0] in {"video/mp4", "video/webm", "video/quicktime"}:
+        if parsed.path.lower().endswith((".mp4", ".m4v", ".webm", ".mov", ".m3u8", ".mpd")) or mime.lower().split(";", 1)[0] in {"video/mp4", "video/webm", "video/quicktime", "application/vnd.apple.mpegurl", "application/dash+xml"}:
             if url not in urls:
                 urls.append(url)
     # Prefer the highest explicitly named common resolution, preserve original order otherwise.
@@ -268,6 +280,57 @@ class VePornExtractor(BaseExtractor):
             timeout=httpx.Timeout(self.timeout, connect=8), transport=self.transport) as client:
             videos, _next_pages, _cursor_info = await self._fetch_listing(client, url)
         return videos
+
+    async def resolve_catalog_cdn(self, declared_url: str, source_page: str) -> str:
+        """Resolve explicitly declared player sources without reading any media body."""
+        if is_direct_media_url(declared_url):
+            return declared_url
+        # This provider is a player document, never a CDN file by itself.
+        player_hosts = {"mydaddy.cc", "www.mydaddy.cc", "veporn.com", "www.veporn.com"}
+        current = declared_url
+        seen = set()
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=8),
+                follow_redirects=False, transport=self.transport, trust_env=False,
+                headers={"User-Agent": self.user_agent}) as client:
+                for _ in range(4):
+                    if is_direct_media_url(current):
+                        return current
+                    parsed = urlparse(current)
+                    if (parsed.scheme != "https" or parsed.hostname not in player_hosts
+                        or parsed.username or parsed.password or parsed.port not in {None, 443}):
+                        raise ExtractionError("Unsupported embedded player host or URL.")
+                    if current in seen:
+                        raise ExtractionError("Embedded player redirect loop.")
+                    seen.add(current)
+                    # Fetch only the public player HTML; never request a media candidate.
+                    async with client.stream("GET", current, headers={
+                        "Accept": "text/html,application/xhtml+xml", "Referer": source_page,
+                    }) as response:
+                        if response.is_redirect:
+                            location = response.headers.get("location")
+                            if not location:
+                                raise ExtractionError("Player redirect has no destination.")
+                            current = urljoin(current, location)
+                            continue
+                        response.raise_for_status()
+                        content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                        if content_type not in {"text/html", "application/xhtml+xml"}:
+                            raise ExtractionError("Player response is not HTML; body was not read.")
+                        body = bytearray()
+                        async for block in response.aiter_bytes():
+                            if len(body) + len(block) > self.max_page_bytes:
+                                raise ExtractionError("Player HTML exceeds the configured size limit.")
+                            body.extend(block)
+                        html = bytes(body).decode(response.encoding or "utf-8", errors="replace")
+                    candidates = _direct_player_candidates(html, current)
+                    direct = next((candidate for candidate in candidates if is_direct_media_url(candidate)), None)
+                    if direct:
+                        return direct
+                    raise ExtractionError("Player HTML does not declare a direct media URL.")
+                raise ExtractionError("Player redirect limit exceeded.")
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ExtractionError(f"Embedded player request failed ({type(exc).__name__}).") from exc
 
     async def iter_collection_metadata(self, url: str):
         """Read the collection API from its first batch; yield raw metadata only."""
