@@ -1,0 +1,42 @@
+name: Crawl video metadata
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Video, model, or category URL"
+        required: true
+        type: string
+      limit:
+        description: "Maximum unique videos (0 = all)"
+        required: false
+        default: "0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: porndb-catalog
+  cancel-in-progress: false
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Extract and save metadata
+        env:
+          GITHUB_TOKEN: ${{ secrets.DB_TOKEN }}
+          GITHUB_REPO: gitroff/Porndb
+          GITHUB_BRANCH: main
+          CRAWL_URL: ${{ inputs.url }}
+          CRAWL_LIMIT: ${{ inputs.limit }}
+          PYTHONUNBUFFERED: "1"
+        run: python -m filenext.crawl "$CRAWL_URL" --limit "$CRAWL_LIMIT"

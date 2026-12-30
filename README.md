@@ -30,6 +30,16 @@ No FFmpeg, PyAV, WZGram, FileNext key, or database is required.
 - `/cancel` — stop indexing; already committed JSON chunks remain.
 - `/start` — help.
 
+## GitHub Actions (no Telegram)
+
+1. In the File-cdn repository, add an Actions repository secret named `DB_TOKEN` with Contents read/write permission on `gitroff/Porndb`. The built-in GitHub Actions token cannot write to a different private repository.
+2. Open Actions → Crawl video metadata → Run workflow. Enter the supported URL and optional limit (`0` = all batches).
+3. Inspect the run logs and summary. Records are committed to the private `Porndb` repository as they are discovered. A failed or canceled run retains completed commits; rerun to skip known records.
+
+The workflow uses the existing catalog indexer and never downloads videos or thumbnails. The workflow is in a public source repository; do not include credentials or private access tokens in input URLs.
+
+For local CLI use, set `GITHUB_TOKEN` and run `python -m filenext.crawl URL --limit 0`.
+
 ## JSON storage
 
 `catalog/videos/veporn/000258.json` contains an array of records.
