@@ -4,12 +4,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import hashlib
 import logging
 import re
 from collections import defaultdict
 from contextlib import aclosing
 from datetime import datetime, timezone
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urljoin
 
 import httpx
 
@@ -34,8 +35,30 @@ def identity(url: str) -> str:
     return str(int(match.group(1)))
 
 
+def api_identity(entry) -> str:
+    if not isinstance(entry, dict):
+        raise CatalogError("Invalid API metadata record.")
+    raw = entry.get("id")
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        raise CatalogError("API record has no stable ID.")
+    value = str(raw)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value):
+        raise CatalogError("API record ID has an unsupported format.")
+    return str(int(value)) if value.isdecimal() else value
+
+
 def chunk_path(video_id: str) -> str:
-    return f"catalog/videos/veporn/{int(video_id) // 500:06d}.json"
+    if video_id.isdecimal():
+        return f"catalog/videos/veporn/{int(video_id) // 500:06d}.json"
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", video_id):
+        raise CatalogError("Invalid catalog ID.")
+    bucket = hashlib.sha256(video_id.encode()).hexdigest()[0]
+    return f"catalog/videos/veporn/hash-{bucket}.json"
+
+
+def record_sort_key(record):
+    value = str(record["video_id"])
+    return (0, int(value)) if value.isdecimal() else (1, value)
 
 
 def labels(url: str) -> dict:
@@ -71,6 +94,52 @@ def make_record(media, source_url: str, tags: dict | None = None) -> dict:
         "models": sorted(set(getattr(media, "models", ()) or ()) | set(tags.get("models", []))),
         "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+
+
+def api_record(entry: dict, collection_url: str, tags: dict) -> dict:
+    """Use declared catalog fields, never synthesize a CDN or probe the media."""
+    video_id = api_identity(entry)
+    slug = entry.get("slug")
+    title = entry.get("title")
+    if not isinstance(slug, str) or not slug.strip() or not isinstance(title, str) or not title.strip():
+        raise CatalogError("API record is missing its slug or title.")
+    # The API's slug may be nonnumeric; the stable record ID is independent.
+    source = urljoin(collection_url, "/" + slug.strip("/")) if "://" not in slug else slug
+    if not _valid_url(source) or urlsplit(source).hostname not in {"veporn.com", "www.veporn.com"}:
+        raise CatalogError("Invalid source page URL.")
+    def declared_url(name):
+        value = entry.get(name)
+        if not isinstance(value, str) or not value.strip() or len(value) > 4096:
+            raise CatalogError(f"API record has no usable {name}.")
+        value = urljoin(collection_url, value)
+        if not _valid_url(value):
+            raise CatalogError(f"API record has invalid {name}.")
+        return value
+    record = {
+        "id": f"veporn:{video_id}", "video_id": video_id,
+        "title": title.strip(), "slug": slug, "source_url": source,
+        "thumbnail_url": declared_url("thumbnailUrl"),
+        "cdn_url": declared_url("cdnUrl"),
+        "duration": entry.get("duration"),
+        "categories": sorted(set(tags.get("categories", []))),
+        "models": sorted(set(tags.get("models", []))),
+        "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    for field, key in (
+        ("externalId", "external_id"), ("categoryId", "category_id"),
+        ("quality", "quality"), ("source", "source"),
+        ("createdAt", "created_at"), ("updatedAt", "updated_at"),
+        ("views", "views"), ("likes", "likes"), ("dislikes", "dislikes"),
+        ("status", "status"),
+    ):
+        value = entry.get(field)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            record[key] = value
+    raw_tags = entry.get("tags")
+    if isinstance(raw_tags, list):
+        names = [tag if isinstance(tag, str) else (tag.get("name") or tag.get("slug")) if isinstance(tag, dict) else None for tag in raw_tags]
+        record["tags"] = sorted({name for name in names if isinstance(name, str) and name})
+    return record
 
 
 def merge_tags(record: dict, tags: dict) -> dict:
@@ -146,7 +215,7 @@ class GitHubCatalog:
                         added += 1
                 if not added and not updated:
                     return 0, 0
-                encoded = json.dumps(sorted(rows.values(), key=lambda r: int(r["video_id"])),
+                encoded = json.dumps(sorted(rows.values(), key=record_sort_key),
                                      ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
                 if len(encoded) > 950_000:
                     raise CatalogError("JSON chunk exceeds the safe GitHub Contents API limit.")
@@ -168,13 +237,62 @@ class CatalogIndexer:
         self.store = store
         self.extractor = extractor or VePornExtractor()
 
+    async def index_collection(self, url, stats, *, limit=None):
+        tags = labels(url)
+        seen = set()
+        pages = self.extractor.iter_collection_metadata(url)
+        async with aclosing(pages):
+            async for _, batch in pages:
+                stats["pages"] += 1
+                groups = defaultdict(list)
+                for entry in batch:
+                    if limit is not None and len(seen) >= limit:
+                        break
+                    try:
+                        vid = api_identity(entry)
+                    except (CatalogError, ValueError):
+                        stats["failed"] += 1
+                        log.warning("Skipped API entry without a valid stable ID.")
+                        continue
+                    if vid in seen:
+                        continue
+                    seen.add(vid)
+                    groups[chunk_path(vid)].append((vid, entry))
+                stats["discovered"] = len(seen)
+                for path, items in groups.items():
+                    known, _ = await self.store.read_chunk(path)
+                    records = []
+                    new_count = 0
+                    for vid, entry in items:
+                        rid = "veporn:" + vid
+                        if rid in known:
+                            stats["duplicates"] += 1
+                            changed = merge_tags(known[rid], tags)
+                            if changed != known[rid]:
+                                records.append(changed)
+                            continue
+                        try:
+                            records.append(api_record(entry, url, tags))
+                            new_count += 1
+                        except (CatalogError, ValueError) as exc:
+                            stats["failed"] += 1
+                            log.warning("Skipped API video %s: %s", vid, exc)
+                    if records:
+                        added, updated = await self.store.save_chunk(path, records)
+                        stats["saved"] += added
+                        stats["updated"] += updated
+                        stats["duplicates"] += max(0, new_count - added)
+                if limit is not None and len(seen) >= limit:
+                    break
+
     async def index(self, url: str, stats: dict, *, limit: int | None = None):
         parsed = urlsplit(url)
         if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"veporn.com", "www.veporn.com"}:
             raise CatalogError("Unsupported source URL.")
         tags = labels(url)
         if self.extractor.is_collection_url(url):
-            pages = self.extractor.iter_collection_pages(url)
+            await self.index_collection(url, stats, limit=limit)
+            return
         else:
             identity(url)
             async def one():

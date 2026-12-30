@@ -43,19 +43,14 @@ For local CLI use, set `GITHUB_TOKEN` and run `python -m filenext.crawl URL --li
 ## JSON storage
 
 `catalog/videos/veporn/000258.json` contains an array of records.
-Each chunk covers 500 numeric source IDs (not one file per video).
-IDs are canonicalized across source URL aliases. A duplicate is skipped before
-the media page is fetched; new category/model tags are merged without creating
-another record. New records are saved in batches per listing page/chunk.
+Each numeric-ID chunk covers 500 source IDs. Nonnumeric API IDs use one of 16 stable hash buckets (not one file per video). Chunks have a safe 950 KB size limit.
+Model and category crawls use the API's explicit stable ID, not the slug suffix. Duplicate API records are skipped; new category/model tags are merged without creating another record. Single-page extraction uses the legacy numeric page ID and may differ from an API ID if the source uses different identifiers. New records are saved in batches per listing page/chunk.
 GitHub blob SHA conflict checks protect concurrent writes. An invalid
 existing chunk is never overwritten.
 
-Files contain URLs, not media. Only explicitly declared direct media links with
-known video extensions and valid thumbnail URLs are recorded. Embedded or
-ambiguous links and missing thumbnails are skipped rather than requesting media
-bytes. Links are not tested for availability and may expire. The default storage repository is private and separate from the bot source repository.
+Files contain URLs, not media. Collection crawling reads the API's declared cdnUrl and thumbnailUrl fields directly; no individual video pages or media requests are needed. Single-page indexing still requires a directly declared media URL with a recognized extension. Missing or invalid URLs are skipped instead of being invented. Links are not tested for availability and may expire. The default storage repository is private and separate from the bot source repository.
 
-Collections follow pagination until the source reports the end, with no fixed page limit. Repeated cursors, missing cursors, and later-page failures are reported as incomplete. Previously committed chunks are retained; resend the URL to retry and skip known video IDs.
+Collections request the API's first batch without a cursor, then follow nextCursor until the source reports the end, with no fixed page limit. Repeated cursors, missing cursors, and later-page failures are reported as incomplete. Previously committed chunks are retained; resend the URL to retry and skip known video IDs.
 The job is sequential to keep request volume and memory bounded. Existing
 source code history contains the previous downloader implementation.
 

@@ -7,7 +7,7 @@ import asyncio
 import re
 from html import unescape
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse, urldefrag
+from urllib.parse import urljoin, urlparse, urldefrag, unquote
 
 import httpx
 
@@ -268,6 +268,62 @@ class VePornExtractor(BaseExtractor):
             timeout=httpx.Timeout(self.timeout, connect=8), transport=self.transport) as client:
             videos, _next_pages, _cursor_info = await self._fetch_listing(client, url)
         return videos
+
+    async def iter_collection_metadata(self, url: str):
+        """Read the collection API from its first batch; yield raw metadata only."""
+        parsed = urlparse(url)
+        parts = parsed.path.strip("/").split("/")
+        if parsed.hostname not in {"veporn.com", "www.veporn.com"} or len(parts) != 2 or parts[0] not in {"pornstar", "category"}:
+            raise ExtractionError("Invalid model or category URL.")
+        headers = {"User-Agent": self.user_agent, "Accept": "text/html,application/xhtml+xml"}
+        async with httpx.AsyncClient(headers=headers, follow_redirects=True,
+            timeout=httpx.Timeout(self.timeout, connect=8), transport=self.transport) as client:
+            try:
+                _, _, cursor_info = await self._fetch_listing(client, url)
+            except httpx.HTTPError as exc:
+                raise ExtractionError("Could not read collection listing.") from exc
+            # The cursor in HTML points to the batch AFTER the initial cards.
+            # Restart the API without a cursor to include the initial batch.
+            if cursor_info:
+                endpoint = httpx.URL(cursor_info[0]).copy_remove_param("cursor")
+            else:
+                endpoint = httpx.URL(urljoin(url, "/api/videos")).copy_merge_params({parts[0]: unquote(parts[1])})
+            if endpoint.host not in {"veporn.com", "www.veporn.com"}:
+                raise ExtractionError("Unexpected collection API host.")
+            cursor = None
+            seen = set()
+            batch_number = 0
+            while True:
+                request_url = endpoint if cursor is None else endpoint.copy_merge_params({"cursor": cursor})
+                if str(request_url) in seen:
+                    raise ExtractionError("Collection API repeated a cursor; scan incomplete.")
+                seen.add(str(request_url))
+                try:
+                    async with client.stream("GET", request_url, headers={
+                        "Referer": url, "Accept": "application/json",
+                    }) as response:
+                        response.raise_for_status()
+                        body = bytearray()
+                        async for block in response.aiter_bytes():
+                            if len(body) + len(block) > self.max_page_bytes:
+                                raise ExtractionError("Collection API response exceeds size limit.")
+                            body.extend(block)
+                    payload = json.loads(body)
+                    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                        raise ValueError("Invalid API response")
+                    batch = payload["data"]
+                    if not isinstance(payload.get("hasMore"), bool):
+                        raise ValueError("Missing hasMore indicator")
+                except (httpx.HTTPError, ValueError) as exc:
+                    raise ExtractionError(f"Collection API failed after {batch_number} batches ({type(exc).__name__}).") from exc
+                batch_number += 1
+                log.info("Collection API batch %s: %s metadata records", batch_number, len(batch))
+                yield batch_number, batch
+                if not payload["hasMore"]:
+                    return
+                cursor = payload.get("nextCursor")
+                if not isinstance(cursor, str) or not cursor:
+                    raise ExtractionError("Collection API reports more results without a valid cursor.")
 
     async def iter_collection_pages(self, url: str):
         """Yield listing pages while a bounded producer scans later pages in background."""

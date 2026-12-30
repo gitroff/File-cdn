@@ -40,6 +40,12 @@ class FakeGitHub:
         return httpx.Response(201)
 
 
+def api_entry(vid, slug=None):
+    return {"id": vid, "slug": slug or f"example-video-{vid}",
+            "title": "Sample video", "cdnUrl": CDN, "thumbnailUrl": THUMB,
+            "duration": 60, "tags": ["example"]}
+
+
 def counters():
     return dict(pages=0, discovered=0, saved=0, duplicates=0, updated=0, failed=0)
 
@@ -82,9 +88,9 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.github.conflict = True
         await self.indexer.index(POST, counters())
         async def pages(url):
-            yield 1, [POST, POST]
-            yield 2, [POST]
-        self.extractor.iter_collection_pages = pages
+            yield 1, [api_entry(1234), api_entry(1234)]
+            yield 2, [api_entry(1234)]
+        self.extractor.iter_collection_metadata = pages
         stats = counters()
         await self.indexer.index("https://veporn.com/category/example", stats, limit=1)
         self.assertEqual(stats["pages"], 1)
@@ -103,8 +109,8 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_two_records_same_chunk(self):
         other = "https://veporn.com/example-video-1235"
         async def pages(url):
-            yield 1, [POST, other]
-        self.extractor.iter_collection_pages = pages
+            yield 1, [api_entry(1234), api_entry(1235)]
+        self.extractor.iter_collection_metadata = pages
         self.extractor.transport = httpx.MockTransport(lambda req: httpx.Response(200, text=HTML, headers={"content-type":"text/html"}))
         stats = counters()
         await self.indexer.index("https://veporn.com/category/example", stats)
@@ -131,9 +137,9 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         other = "https://veporn.com/second-video-1235"
         async def pages(url):
             self.assertEqual(url, "https://veporn.com/pornstar/example-model")
-            yield 1, [POST]
-            yield 2, [POST, other]
-        self.extractor.iter_collection_pages = pages
+            yield 1, [api_entry(1234)]
+            yield 2, [api_entry(1234), api_entry(1235)]
+        self.extractor.iter_collection_metadata = pages
         self.extractor.transport = httpx.MockTransport(lambda req: httpx.Response(200, text=HTML, headers={"content-type": "text/html"}))
         stats = counters()
         await self.indexer.index("https://veporn.com/pornstar/example-model", stats)
@@ -141,3 +147,46 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         rows, _ = await self.store.read_chunk(chunk_path("1234"))
         self.assertEqual(len(rows), 2)
         self.assertTrue(all("example-model" in row["models"] for row in rows.values()))
+
+    async def test_api_records_with_nonnumeric_ids_and_slugs_first_batch(self):
+        entries = []
+        for idx in range(85):
+            entry = api_entry(f"uuid-example-{idx}", f"sample-without-numeric-suffix-{chr(97 + idx % 26)}")
+            entry["cdnUrl"] = f"https://cdn.example.test/media/{idx}"
+            entry["externalId"] = str(idx)
+            entries.append(entry)
+        calls = []
+        async def handler(request):
+            calls.append(str(request.url))
+            if request.url.path == "/pornstar/example-model":
+                return httpx.Response(200, text='<html></html>', headers={"content-type": "text/html"})
+            self.assertEqual(request.url.path, "/api/videos")
+            self.assertEqual(request.url.params["pornstar"], "example-model")
+            start = int(request.url.params.get("cursor", "0"))
+            end = min(start + 24, len(entries))
+            return httpx.Response(200, json={
+                "data": entries[start:end], "hasMore": end < len(entries),
+                "nextCursor": str(end) if end < len(entries) else None,
+            })
+        self.extractor.transport = httpx.MockTransport(handler)
+        stats = counters()
+        await self.indexer.index("https://veporn.com/pornstar/example-model", stats)
+        self.assertEqual((stats["pages"], stats["discovered"], stats["saved"], stats["failed"]), (4, 85, 85, 0))
+        self.assertEqual(len(calls), 5)
+        self.assertNotIn("cursor=", calls[1])
+        self.assertLess(len(self.github.files), 85)
+        row, _ = await self.store.read_chunk(chunk_path("uuid-example-0"))
+        self.assertEqual(row["veporn:uuid-example-0"]["cdn_url"], "https://cdn.example.test/media/0")
+        self.assertIn("example-model", row["veporn:uuid-example-0"]["models"])
+        stats = counters()
+        await self.indexer.index("https://veporn.com/pornstar/example-model", stats)
+        self.assertEqual((stats["saved"], stats["duplicates"]), (0, 85))
+
+    async def test_invalid_api_record_does_not_fabricate_cdn(self):
+        async def pages(url):
+            yield 1, [{**api_entry("uuid-1", "no-numeric-slug"), "cdnUrl": None}]
+        self.extractor.iter_collection_metadata = pages
+        stats = counters()
+        await self.indexer.index("https://veporn.com/category/example", stats)
+        self.assertEqual((stats["discovered"], stats["saved"], stats["failed"]), (1, 0, 1))
+        self.assertEqual(self.github.writes, 0)
