@@ -1,1 +1,1 @@
-"""Telegram control interface. Video files are never sent to Telegram."""
+"""Telegram control interface for metadata-only indexing."""

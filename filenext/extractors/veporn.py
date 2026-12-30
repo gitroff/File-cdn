@@ -139,6 +139,18 @@ def _is_video_path(path: str) -> bool:
     return bool(re.fullmatch(r"/[a-z0-9][a-z0-9-]*-\d+", normalized))
 
 
+def _metadata_names(value):
+    if not isinstance(value, list):
+        value = [value]
+    result = []
+    for item in value:
+        if isinstance(item, dict):
+            item = item.get("name")
+        if isinstance(item, str) and item.strip():
+            result.append(item.strip())
+    return tuple(dict.fromkeys(result))
+
+
 class VePornExtractor(BaseExtractor):
     hosts = ("veporn.com",)
 
@@ -289,7 +301,8 @@ class VePornExtractor(BaseExtractor):
             except Exception as exc:
                 await queue.put(exc)
             finally:
-                await queue.put(sentinel)
+                if not asyncio.current_task().cancelling():
+                    await queue.put(sentinel)
 
         task = asyncio.create_task(produce())
         try:
@@ -362,6 +375,10 @@ class VePornExtractor(BaseExtractor):
             try:
                 async with client.stream("GET", url) as response:
                     response.raise_for_status()
+                    if not validate_media:
+                        content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+                        if content_type and content_type not in {"text/html", "application/xhtml+xml"}:
+                            raise ExtractionError("Expected an HTML metadata page.")
                     page = bytearray()
                     async for block in response.aiter_bytes():
                         if len(page) + len(block) > self.max_page_bytes:
@@ -428,4 +445,6 @@ class VePornExtractor(BaseExtractor):
                 False,
                 download_referer=download_referer,
                 download_user_agent=self.user_agent,
+                categories=_metadata_names(video.get("genre")) + _metadata_names(video.get("category")),
+                models=_metadata_names(video.get("actor")),
             )

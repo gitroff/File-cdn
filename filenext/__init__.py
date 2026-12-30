@@ -1,1 +1,1 @@
-"""FileNext bot package."""
+"""File-CDN metadata indexer."""
