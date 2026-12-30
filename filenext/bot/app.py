@@ -10,6 +10,7 @@ from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from filenext.catalog import CatalogError, CatalogIndexer, GitHubCatalog
+from filenext.extractors.base import ExtractionError
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +40,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.effective_message.reply_text(
         "📚 FILE-CDN • Metadata Indexer\n\n"
-        "Send a supported video or collection URL to extract and save metadata.\n"
+        "Send a video, model (pornstar), or category page URL. Collection URLs scan all available pages.\n"
         "/index URL [count] — index a URL, optionally limiting collection size\n"
         "/status — current job\n/cancel — stop indexing\n"
         "Only metadata and links are stored. No media downloads or uploads."
@@ -105,11 +106,16 @@ async def handle_index(update, context):
         refresh_task = asyncio.create_task(refresh())
         try:
             await indexer.index(args[0], stats, limit=limit)
-            stats["status"] = "Complete" if not stats["failed"] else "Completed with skipped/failed items"
+            if not stats["discovered"]:
+                stats["status"] = "No video posts discovered"
+            elif stats["failed"]:
+                stats["status"] = "Completed with skipped/failed items"
+            else:
+                stats["status"] = "Complete"
         except asyncio.CancelledError:
             stats["status"] = "Cancelled"
-        except CatalogError as exc:
-            stats["status"] = str(exc)
+        except (CatalogError, ExtractionError) as exc:
+            stats["status"] = f"Incomplete: {exc}"
         except Exception as exc:
             log.warning("Index job failed: %s", type(exc).__name__)
             stats["status"] = f"Failed ({type(exc).__name__})"

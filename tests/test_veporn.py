@@ -266,3 +266,40 @@ class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class UnlimitedCollectionTests(unittest.IsolatedAsyncioTestCase):
+    def extractor(self, handler):
+        extractor = VePornExtractor(transport=httpx.MockTransport(handler))
+        async def fake_listing(client, url):
+            return [], [], ("https://veporn.com/api/videos?pornstar=example", "1")
+        extractor._fetch_listing = fake_listing
+        return extractor
+
+    async def test_model_scan_exceeds_old_page_limit(self):
+        async def handler(request):
+            cursor = int(request.url.params["cursor"])
+            return httpx.Response(200, json={
+                "data": [{"slug": f"example-video-{1000 + cursor}"}],
+                "hasMore": cursor < 105,
+                "nextCursor": str(cursor + 1) if cursor < 105 else None,
+            })
+        extractor = self.extractor(handler)
+        pages = [page async for page in extractor.iter_collection_pages("https://veporn.com/pornstar/example")]
+        self.assertEqual(len(pages), 106)
+        self.assertEqual(pages[-1][1], ["https://veporn.com/example-video-1105"])
+
+    async def test_repeated_cursor_is_reported_as_incomplete(self):
+        async def handler(request):
+            return httpx.Response(200, json={"data": [], "hasMore": True, "nextCursor": "1"})
+        extractor = self.extractor(handler)
+        with self.assertRaisesRegex(VePornExtractionError, "repeated"):
+            async for _ in extractor.iter_collection_pages("https://veporn.com/pornstar/example"):
+                pass
+
+    async def test_later_api_failure_is_not_success(self):
+        async def handler(request):
+            return httpx.Response(503)
+        extractor = self.extractor(handler)
+        with self.assertRaisesRegex(VePornExtractionError, "failed after 1 pages"):
+            async for _ in extractor.iter_collection_pages("https://veporn.com/pornstar/example"):
+                pass

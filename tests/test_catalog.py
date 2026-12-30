@@ -126,3 +126,18 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(chunk_path("1234"), chunk_path("1500"))
         with self.assertRaises(CatalogError):
             identity("https://example.test/example-video-1234")
+
+    async def test_model_collection_all_pages_and_tags(self):
+        other = "https://veporn.com/second-video-1235"
+        async def pages(url):
+            self.assertEqual(url, "https://veporn.com/pornstar/example-model")
+            yield 1, [POST]
+            yield 2, [POST, other]
+        self.extractor.iter_collection_pages = pages
+        self.extractor.transport = httpx.MockTransport(lambda req: httpx.Response(200, text=HTML, headers={"content-type": "text/html"}))
+        stats = counters()
+        await self.indexer.index("https://veporn.com/pornstar/example-model", stats)
+        self.assertEqual((stats["pages"], stats["discovered"], stats["saved"]), (2, 2, 2))
+        rows, _ = await self.store.read_chunk(chunk_path("1234"))
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all("example-model" in row["models"] for row in rows.values()))

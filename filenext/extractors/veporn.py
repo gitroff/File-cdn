@@ -237,64 +237,68 @@ class VePornExtractor(BaseExtractor):
         sentinel = object()
 
         async def produce():
-            seen_pages, seen_videos = set(), set()
+            seen_pages, seen_videos, seen_cursors = set(), set(), set()
             pending = [url]
             page_number = 0
             try:
                 async with httpx.AsyncClient(headers=headers, follow_redirects=True,
                     timeout=httpx.Timeout(self.timeout, connect=8), transport=self.transport) as client:
-                    while pending and page_number < 100:
+                    while pending:
                         page_url = pending.pop(0)
                         if page_url in seen_pages:
                             continue
                         seen_pages.add(page_url)
                         try:
                             videos, next_pages, cursor_info = await self._fetch_listing(client, page_url)
-                        except Exception as exc:
-                            if page_number == 0:
-                                raise
-                            # A later page failure should not discard already discovered videos.
-                            break
+                        except httpx.HTTPError as exc:
+                            raise ExtractionError(f"Collection listing failed after {page_number} pages.") from exc
                         fresh = [item for item in videos if item not in seen_videos]
                         seen_videos.update(fresh)
                         page_number += 1
                         await queue.put((page_number, fresh))
-                        # Consume every infinite-scroll API batch before moving
-                        # to any conventional pagination links.
                         if cursor_info:
                             api_url, cursor = cursor_info
-                            has_more = bool(cursor)
-                            while has_more and page_number < 100:
+                            while cursor:
+                                if not isinstance(cursor, str):
+                                    raise ExtractionError("Collection returned an invalid pagination cursor.")
+                                request_url = httpx.URL(api_url).copy_merge_params({"cursor": cursor})
+                                if str(request_url) in seen_cursors:
+                                    raise ExtractionError("Collection pagination repeated a cursor; scan incomplete.")
+                                seen_cursors.add(str(request_url))
                                 try:
-                                    # Merge the cursor into the endpoint's existing query.
-                                    # Passing params= to httpx.get() replaces existing filters
-                                    # such as category=asian or pornstar=lucy-mochi.
-                                    request_url = httpx.URL(api_url).copy_merge_params({"cursor": cursor})
-                                    api_response = await client.get(
-                                        request_url,
-                                        headers={"Referer": page_url, "Accept": "application/json"},
-                                    )
-                                    api_response.raise_for_status()
-                                    payload = api_response.json()
-                                    batch = payload.get("data", [])
-                                    fresh_api = []
-                                    for entry in batch:
-                                        slug = entry.get("slug") if isinstance(entry, dict) else None
-                                        if slug:
-                                            video_url = urljoin(page_url, "/" + str(slug).strip("/"))
-                                            if video_url not in seen_videos:
-                                                fresh_api.append(video_url)
-                                    fresh_api = list(dict.fromkeys(fresh_api))
-                                    seen_videos.update(fresh_api)
-                                    page_number += 1
-                                    await queue.put((page_number, fresh_api))
-                                    cursor = payload.get("nextCursor")
-                                    has_more = bool(payload.get("hasMore") and cursor)
-                                except Exception:
-                                    # Keep all videos already discovered if a later
-                                    # cursor request fails; don't discard the scan.
-                                    has_more = False
+                                    async with client.stream("GET", request_url, headers={
+                                        "Referer": page_url, "Accept": "application/json",
+                                    }) as response:
+                                        response.raise_for_status()
+                                        body = bytearray()
+                                        async for block in response.aiter_bytes():
+                                            if len(body) + len(block) > self.max_page_bytes:
+                                                raise ExtractionError("Collection API page exceeds the configured size limit.")
+                                            body.extend(block)
+                                    payload = json.loads(body)
+                                    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                                        raise ValueError("Invalid collection payload")
+                                    batch = payload["data"]
+                                except (httpx.HTTPError, ValueError) as exc:
+                                    raise ExtractionError(f"Collection API failed after {page_number} pages.") from exc
+                                fresh_api = []
+                                for entry in batch:
+                                    slug = entry.get("slug") if isinstance(entry, dict) else None
+                                    path = "/" + str(slug).strip("/") if slug else ""
+                                    if not _is_video_path(path):
+                                        continue
+                                    video_url = urljoin(page_url, path)
+                                    if video_url not in seen_videos:
+                                        fresh_api.append(video_url)
+                                fresh_api = list(dict.fromkeys(fresh_api))
+                                seen_videos.update(fresh_api)
+                                page_number += 1
+                                await queue.put((page_number, fresh_api))
+                                if not payload.get("hasMore"):
                                     break
+                                cursor = payload.get("nextCursor")
+                                if not cursor:
+                                    raise ExtractionError("Collection reports more pages but provides no next cursor.")
                         for next_url in next_pages:
                             if next_url not in seen_pages and next_url not in pending:
                                 pending.append(next_url)

@@ -24,7 +24,7 @@ No FFmpeg, PyAV, WZGram, FileNext key, or database is required.
 
 ## Commands
 
-- Paste a video or supported collection URL to index it.
+- Paste a video URL, model page (`/pornstar/<model-slug>`), or category page (`/category/<category-slug>`). Collections scan every available page by default.
 - `/index URL 50` — index at most 50 unique video pages.
 - `/status` — current/last job counters.
 - `/cancel` — stop indexing; already committed JSON chunks remain.
@@ -45,7 +45,7 @@ known video extensions and valid thumbnail URLs are recorded. Embedded or
 ambiguous links and missing thumbnails are skipped rather than requesting media
 bytes. Links are not tested for availability and may expire. The default storage repository is private and separate from the bot source repository.
 
-The existing collection adapter follows pagination up to 100 listing pages.
+Collections follow pagination until the source reports the end, with no fixed page limit. Repeated cursors, missing cursors, and later-page failures are reported as incomplete. Previously committed chunks are retained; resend the URL to retry and skip known video IDs.
 The job is sequential to keep request volume and memory bounded. Existing
 source code history contains the previous downloader implementation.
 
