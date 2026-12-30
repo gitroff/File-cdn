@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import re
 from collections import defaultdict
 from contextlib import aclosing
@@ -14,6 +15,9 @@ import httpx
 
 from filenext.extractors.veporn import VePornExtractor
 from filenext.extractors.base import ExtractionError
+
+
+log = logging.getLogger(__name__)
 
 
 class CatalogError(RuntimeError):
@@ -211,6 +215,8 @@ class CatalogIndexer:
                         except (CatalogError, ExtractionError, ValueError, httpx.HTTPError) as exc:
                             stats["failed"] += 1
                             stats["last_error"] = type(exc).__name__
+                            reason = re.sub(r"https?://[^\s]+", "[URL]", str(exc))[:180]
+                            log.warning("Skipped video ID %s: %s (%s)", vid, reason, type(exc).__name__)
                     if records:
                         added, updated = await self.store.save_chunk(path, records)
                         stats["saved"] += added

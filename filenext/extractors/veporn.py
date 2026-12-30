@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import asyncio
 import re
 from html import unescape
@@ -14,6 +15,7 @@ from filenext.extractors.base import BaseExtractor, ExtractionError
 from filenext.models import ExtractedMedia
 
 VePornExtractionError = ExtractionError
+log = logging.getLogger(__name__)
 
 
 class _PageMetadata(HTMLParser):
@@ -139,6 +141,44 @@ def _is_video_path(path: str) -> bool:
     return bool(re.fullmatch(r"/[a-z0-9][a-z0-9-]*-\d+", normalized))
 
 
+def _entry_video_path(entry, _depth=0):
+    """Normalize supported card schemas without accepting external or media URLs."""
+    if _depth > 4:
+        return None
+    if isinstance(entry, str):
+        entry = {"url": entry}
+    if not isinstance(entry, dict):
+        return None
+    for key in ("video", "post", "node", "attributes"):
+        nested = entry.get(key)
+        if isinstance(nested, dict):
+            path = _entry_video_path({**entry, **nested, key: None}, _depth + 1)
+            if path:
+                return path
+    for key in ("url", "href", "path", "permalink", "link", "slug"):
+        value = entry.get(key)
+        if not isinstance(value, str):
+            continue
+        value = value.strip()
+        if not value:
+            continue
+        parsed = urlparse(value)
+        if parsed.netloc and parsed.hostname not in {"veporn.com", "www.veporn.com"}:
+            continue
+        if parsed.scheme and parsed.scheme not in {"http", "https"}:
+            continue
+        path = "/" + parsed.path.strip("/")
+        if _is_video_path(path):
+            return path
+        if key == "slug" and re.fullmatch(r"/[a-zA-Z0-9][a-zA-Z0-9-]*", path):
+            raw_id = entry.get("id", entry.get("videoId", entry.get("video_id", entry.get("post_id"))))
+            if isinstance(raw_id, (int, str)) and str(raw_id).isdecimal():
+                candidate = f"{path}-{raw_id}"
+                if _is_video_path(candidate):
+                    return candidate
+    return None
+
+
 def _metadata_names(value):
     if not isinstance(value, list):
         value = [value]
@@ -209,11 +249,12 @@ class VePornExtractor(BaseExtractor):
                     cursor_info = (api_url, cursor)
             except (ValueError, TypeError):
                 cursor_info = None
-        # Include all video slugs in the initial server-rendered batch.
-        for slug in re.findall(r'\\\\"slug\\\\":\\\\"([^\\\\"]+)\\\\"', page_text):
-            candidate_path = "/" + slug.strip("/") if slug else ""
-            if _is_video_path(candidate_path):
-                videos.append(urljoin(final_url, candidate_path))
+        # Server-rendered cards may appear in plain or escaped RSC JSON.
+        decoded = re.sub(r'\\+"', '"', page_text)
+        for match in re.finditer(r'"slug"\s*:\s*"([^"]+)"', decoded):
+            path = _entry_video_path({"slug": match.group(1)})
+            if path:
+                videos.append(urljoin(final_url, path))
         videos = list(dict.fromkeys(videos))
         next_pages = list(dict.fromkeys(next_pages))
         return videos, next_pages, cursor_info
@@ -255,6 +296,7 @@ class VePornExtractor(BaseExtractor):
                         fresh = [item for item in videos if item not in seen_videos]
                         seen_videos.update(fresh)
                         page_number += 1
+                        log.info("Collection batch %s: %s listing links, %s new", page_number, len(videos), len(fresh))
                         await queue.put((page_number, fresh))
                         if cursor_info:
                             api_url, cursor = cursor_info
@@ -282,17 +324,26 @@ class VePornExtractor(BaseExtractor):
                                 except (httpx.HTTPError, ValueError) as exc:
                                     raise ExtractionError(f"Collection API failed after {page_number} pages.") from exc
                                 fresh_api = []
+                                recognized = 0
+                                unknown_keys = set()
                                 for entry in batch:
-                                    slug = entry.get("slug") if isinstance(entry, dict) else None
-                                    path = "/" + str(slug).strip("/") if slug else ""
-                                    if not _is_video_path(path):
+                                    path = _entry_video_path(entry)
+                                    if not path:
+                                        if isinstance(entry, dict):
+                                            unknown_keys.update(str(key)[:40] for key in entry)
                                         continue
+                                    recognized += 1
                                     video_url = urljoin(page_url, path)
                                     if video_url not in seen_videos:
                                         fresh_api.append(video_url)
                                 fresh_api = list(dict.fromkeys(fresh_api))
                                 seen_videos.update(fresh_api)
                                 page_number += 1
+                                log.info("Collection batch %s: %s API entries, %s recognized, %s new",
+                                         page_number, len(batch), recognized, len(fresh_api))
+                                if recognized < len(batch):
+                                    log.warning("Unrecognized entries: %s; field names: %s",
+                                                len(batch) - recognized, ", ".join(sorted(unknown_keys)[:20]))
                                 await queue.put((page_number, fresh_api))
                                 if not payload.get("hasMore"):
                                     break
@@ -395,21 +446,39 @@ class VePornExtractor(BaseExtractor):
             except httpx.HTTPError as exc:
                 raise ExtractionError(f"Could not fetch VePorn page: {exc}") from exc
 
+            html = bytes(page).decode(encoding, errors="replace")
             parser = _PageMetadata()
-            parser.feed(bytes(page).decode(encoding, errors="replace"))
+            parser.feed(html)
             video = None
+            fallback_video = None
             for doc in parser.docs:
                 try:
                     data = json.loads(doc)
                 except (ValueError, TypeError):
                     continue
-                video = next((v for v in _videos(data) if v.get("contentUrl")), None)
+                for candidate in _videos(data):
+                    if fallback_video is None:
+                        fallback_video = candidate
+                    if candidate.get("contentUrl"):
+                        video = candidate
+                        break
                 if video:
                     break
-            if not video:
-                raise ExtractionError("No VideoObject with contentUrl found.")
-
-            media_url = urljoin(page_url, str(video["contentUrl"]))
+            if not validate_media:
+                video = video or fallback_video
+                candidates = _direct_player_candidates(html, page_url)
+                if video and video.get("contentUrl"):
+                    declared = urljoin(page_url, str(video["contentUrl"]))
+                    if urlparse(declared).path.lower().endswith((".mp4", ".m4v", ".webm", ".mov")):
+                        candidates.insert(0, declared)
+                if not candidates:
+                    raise ExtractionError("No direct media URL declared in the metadata page.")
+                media_url = candidates[0]
+                video = video or {}
+            else:
+                if not video:
+                    raise ExtractionError("No VideoObject with contentUrl found.")
+                media_url = urljoin(page_url, str(video["contentUrl"]))
             if urlparse(media_url).scheme not in {"http", "https"}:
                 raise ExtractionError("Extracted media URL is not HTTP(S).")
             download_referer = page_url

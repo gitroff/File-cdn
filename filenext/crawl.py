@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 from pathlib import Path
 
@@ -90,6 +91,9 @@ async def run_index(url: str, limit: int, store: GitHubCatalog, *, indexer=None)
 
 
 def main(argv=None):
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     args = parser().parse_args(argv)
     token = os.getenv("GITHUB_TOKEN", "").strip()
     if not token:

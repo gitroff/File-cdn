@@ -303,3 +303,40 @@ class UnlimitedCollectionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(VePornExtractionError, "failed after 1 pages"):
             async for _ in extractor.iter_collection_pages("https://veporn.com/pornstar/example"):
                 pass
+
+    async def test_cursor_cards_use_multiple_schema_shapes(self):
+        async def handler(request):
+            return httpx.Response(200, json={"data": [
+                {"slug": "first-example", "id": 1201},
+                {"href": "/second-example-1202"},
+                {"video": {"slug": "third-example-1203"}},
+                {"url": "https://external.example/fourth-example-1204"},
+            ], "hasMore": False})
+        extractor = self.extractor(handler)
+        pages = [p async for p in extractor.iter_collection_pages("https://veporn.com/pornstar/example")]
+        self.assertEqual(pages[-1][1], [
+            "https://veporn.com/first-example-1201",
+            "https://veporn.com/second-example-1202",
+            "https://veporn.com/third-example-1203",
+        ])
+
+    async def test_same_page_source_fallback_no_media_probe(self):
+        html = HTML.replace(MEDIA_URL, "https://example.test/player")
+        html += '<video><source src="https://cdn.example.test/sample.mp4" type="video/mp4"></video>'
+        calls = []
+        async def handler(request):
+            calls.append(str(request.url))
+            self.assertEqual(str(request.url), PAGE_URL)
+            return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+        extractor = VePornExtractor(transport=httpx.MockTransport(handler))
+        media = await extractor.extract(PAGE_URL, validate_media=False)
+        self.assertEqual(media.download_url, "https://cdn.example.test/sample.mp4")
+        self.assertEqual(calls, [PAGE_URL])
+
+    async def test_initial_escaped_slug_is_discovered(self):
+        html = r'<script>self.__next_f.push([1,"{\"slug\":\"sample-12345\"}"])</script>'
+        async def handler(request):
+            return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+        extractor = VePornExtractor(transport=httpx.MockTransport(handler))
+        pages = [p async for p in extractor.iter_collection_pages("https://veporn.com/pornstar/example")]
+        self.assertEqual(pages[0][1], ["https://veporn.com/sample-12345"])
